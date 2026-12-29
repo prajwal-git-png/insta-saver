@@ -11,7 +11,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const IS_PROD = process.env.NODE_ENV === 'production';
+const DIST_DIR = path.resolve(__dirname, 'dist');
+const HAS_DIST = fs.existsSync(path.join(DIST_DIR, 'index.html'));
+const IS_PROD =
+  process.env.NODE_ENV === 'production' ||
+  (process.env.NODE_ENV !== 'development' && HAS_DIST);
+const INSTAGRAM_SESSIONID = (process.env.INSTAGRAM_SESSIONID || '').trim();
 
 const INSTAGRAM_HOSTS = new Set([
   'instagram.com',
@@ -43,6 +48,32 @@ const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MOBILE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
+const CRAWLER_UA =
+  'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+const IG_WEB_APP_ID = '936619743392459';
+const SHORTCODE_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function shortcodeToMediaId(shortcode: string): string | null {
+  let id = 0n;
+  for (const ch of shortcode) {
+    const idx = SHORTCODE_ALPHABET.indexOf(ch);
+    if (idx === -1) return null;
+    id = id * 64n + BigInt(idx);
+  }
+  return id.toString();
+}
+
+function buildCookieHeader(extraCookies: string[]): string {
+  const parts = [...extraCookies];
+  if (INSTAGRAM_SESSIONID) {
+    const hasSession = parts.some((p) => p.startsWith('sessionid='));
+    if (!hasSession) {
+      parts.push(`sessionid=${INSTAGRAM_SESSIONID}`);
+    }
+  }
+  return parts.filter(Boolean).join('; ');
+}
 
 export interface MediaVariant {
   id: string;
@@ -747,6 +778,14 @@ app.post('/api/resolve', async (req: Request, res: Response) => {
         ua: DESKTOP_UA,
       },
       {
+        url: `https://www.instagram.com/p/${shortcode}/embed/`,
+        ua: DESKTOP_UA,
+      },
+      {
+        url: `https://www.instagram.com/${kind}/${shortcode}/`,
+        ua: CRAWLER_UA,
+      },
+      {
         url: `https://www.instagram.com/${kind}/${shortcode}/`,
         ua: DESKTOP_UA,
       },
@@ -757,28 +796,100 @@ app.post('/api/resolve', async (req: Request, res: Response) => {
     ];
 
     let bestImageOnly: ResolvedMediaItem | null = null;
+    const handshakeCookies: string[] = [];
+    let csrfToken = '';
+    let lsdToken = '';
 
+    // Strategy 0: Optional authenticated media info lookup when INSTAGRAM_SESSIONID is configured
+    if (INSTAGRAM_SESSIONID) {
+      const mediaId = shortcodeToMediaId(shortcode);
+      if (mediaId) {
+        const apiUrl = validateInstagramUrl(
+          `https://www.instagram.com/api/v1/media/${mediaId}/info/`,
+        );
+        if (apiUrl) {
+          try {
+            const {response} = await fetchWithSafeRedirects(
+              apiUrl,
+              {
+                'User-Agent': DESKTOP_UA,
+                Accept: 'application/json',
+                'X-IG-App-ID': IG_WEB_APP_ID,
+                Cookie: buildCookieHeader([]),
+                Referer: canonicalUrl,
+              },
+              validateInstagramUrl,
+              10_000,
+            );
+            if (response.ok) {
+              const json = (await response.json()) as Record<string, unknown>;
+              const result = parseInstagramHtml(
+                `<script type="application/json">${JSON.stringify(json)}</script>`,
+                shortcode,
+                canonicalUrl,
+              );
+              if (result && result.type === 'video') {
+                res.json({media: result});
+                return;
+              }
+              if (result && !bestImageOnly) {
+                bestImageOnly = result;
+              }
+            }
+          } catch {
+            // Fall through to HTML/GraphQL strategies
+          }
+        }
+      }
+    }
+
+    // Strategy 1: Public embed, OpenGraph crawler, and page HTML strategies
     for (const candidate of candidates) {
       const candidateUrl = validateInstagramUrl(candidate.url);
       if (!candidateUrl) continue;
       try {
+        const reqHeaders: Record<string, string> = {
+          'User-Agent': candidate.ua,
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+        };
+        const cookieStr = buildCookieHeader(handshakeCookies);
+        if (cookieStr) {
+          reqHeaders.Cookie = cookieStr;
+        }
+
         const {response} = await fetchWithSafeRedirects(
           candidateUrl,
-          {
-            'User-Agent': candidate.ua,
-            Accept:
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Sec-Fetch-Dest': 'document',
-            'Sec-Fetch-Mode': 'navigate',
-            'Sec-Fetch-Site': 'none',
-          },
+          reqHeaders,
           validateInstagramUrl,
           10_000,
         );
 
+        const setCookies =
+          typeof response.headers.getSetCookie === 'function'
+            ? response.headers.getSetCookie()
+            : [];
+        for (const rawCookie of setCookies) {
+          const kv = rawCookie.split(';')[0]?.trim();
+          if (kv && !handshakeCookies.includes(kv)) {
+            handshakeCookies.push(kv);
+            if (kv.startsWith('csrftoken=') && !csrfToken) {
+              csrfToken = kv.slice('csrftoken='.length);
+            }
+          }
+        }
+
         if (!response.ok) continue;
         const html = await readTextLimited(response, MAX_HTML_BYTES);
+        if (!lsdToken) {
+          const lsdMatch = html.match(/"LSD",\[\],\{"token":"([^"]+)"/);
+          if (lsdMatch?.[1]) lsdToken = lsdMatch[1];
+        }
+
         const result = parseInstagramHtml(html, shortcode, canonicalUrl);
         if (result && result.type === 'video') {
           res.json({media: result});
@@ -789,6 +900,63 @@ app.post('/api/resolve', async (req: Request, res: Response) => {
         }
       } catch {
         // Try next extraction strategy cleanly
+      }
+    }
+
+    // Strategy 2: GraphQL query using handshake CSRF & LSD tokens
+    if (csrfToken || INSTAGRAM_SESSIONID) {
+      const docIds = ['8845758582119845', '10015901848480474', '7950326061742207'];
+      for (const docId of docIds) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8_000);
+        try {
+          const vars = encodeURIComponent(
+            JSON.stringify({
+              shortcode,
+              fetch_tagged_user_count: null,
+              hoisted_comment_id: null,
+              hoisted_reply_id: null,
+            }),
+          );
+          const lsd = lsdToken || 'AVqbxe3J_YA';
+          const gqlRes = await fetch('https://www.instagram.com/graphql/query', {
+            method: 'POST',
+            headers: {
+              'User-Agent': DESKTOP_UA,
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'X-IG-App-ID': IG_WEB_APP_ID,
+              'X-CSRFToken': csrfToken,
+              'X-FB-LSD': lsd,
+              'X-ASBD-ID': '129477',
+              Origin: 'https://www.instagram.com',
+              Referer: canonicalUrl,
+              Cookie: buildCookieHeader(handshakeCookies),
+              'Sec-Fetch-Site': 'same-origin',
+              'Sec-Fetch-Mode': 'cors',
+              'Sec-Fetch-Dest': 'empty',
+            },
+            body: `variables=${vars}&doc_id=${docId}&lsd=${encodeURIComponent(lsd)}`,
+            signal: controller.signal,
+          });
+          if (!gqlRes.ok) continue;
+          const jsonText = await readTextLimited(gqlRes, MAX_HTML_BYTES);
+          const result = parseInstagramHtml(
+            `<script type="application/json">${jsonText}</script>`,
+            shortcode,
+            canonicalUrl,
+          );
+          if (result && result.type === 'video') {
+            res.json({media: result});
+            return;
+          }
+          if (result && !bestImageOnly) {
+            bestImageOnly = result;
+          }
+        } catch {
+          // Continue trying next docId
+        } finally {
+          clearTimeout(timer);
+        }
       }
     }
 
@@ -982,6 +1150,10 @@ app.get('/api/thumbnail', (req: Request, res: Response) => {
   void streamProxyMedia(req, res, 'image');
 });
 
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({error: 'API endpoint not found.'});
+});
+
 // Safe error handler for malformed JSON or unexpected route errors
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   if (res.headersSent) return;
@@ -993,28 +1165,46 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 
 async function startServer(): Promise<void> {
   if (!IS_PROD) {
+    process.env.DISABLE_HMR = 'true';
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('*', (req: Request, res: Response) => {
-        if (req.path.startsWith('/api/')) {
-          res.status(404).json({error: 'Not found'});
-          return;
-        }
-        res.sendFile(path.join(distDir, 'index.html'));
-      });
-    }
+  } else if (HAS_DIST) {
+    app.use(
+      express.static(DIST_DIR, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'sw.js' ||
+            base === 'manifest.webmanifest' ||
+            base === 'index.html'
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({error: 'Not found'});
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(DIST_DIR, 'index.html'));
+    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`InstaSaver server listening on http://localhost:${PORT}`);
+    console.log(
+      `InstaSaver server (${IS_PROD ? 'production' : 'development'}) listening on http://localhost:${PORT}`,
+    );
   });
 }
 

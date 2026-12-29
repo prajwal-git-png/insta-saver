@@ -154,12 +154,27 @@ export default function App() {
       setResolving(true);
       setResolved(null);
 
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 25_000);
+
       try {
         const response = await fetch('/api/resolve', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({url: extracted}),
+          signal: controller.signal,
         });
+
+        const contentType = (
+          response.headers.get('content-type') || ''
+        ).toLowerCase();
+        if (!contentType.includes('application/json')) {
+          setResolveError(
+            `The media service returned an unexpected response (HTTP ${response.status}). Please redeploy or refresh and try again.`,
+          );
+          return;
+        }
+
         const data = (await response.json()) as {
           media?: ResolvedMediaItem;
           error?: string;
@@ -175,11 +190,18 @@ export default function App() {
 
         setResolved(data.media);
         setSelectedVariantId(data.media.variants[0]?.id || '');
-      } catch {
-        setResolveError(
-          'Unable to reach the media service right now. Please try again in a moment.',
-        );
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          setResolveError(
+            'The request timed out while fetching the link. Please try again.',
+          );
+        } else {
+          setResolveError(
+            'Could not connect to the media service. Check your connection and try again.',
+          );
+        }
       } finally {
+        window.clearTimeout(timeoutId);
         setResolving(false);
       }
     },
@@ -844,6 +866,25 @@ export default function App() {
                                 </span>
                               </button>
                             </div>
+                            <a
+                              href={buildProxyVideoUrl(
+                                selectedVariant.url,
+                                buildSafeFilename(
+                                  resolved.title,
+                                  resolved.author,
+                                  selectedVariant.mimeType,
+                                ),
+                                true,
+                              )}
+                              download={buildSafeFilename(
+                                resolved.title,
+                                resolved.author,
+                                selectedVariant.mimeType,
+                              )}
+                              className="mt-3 inline-block text-xs uppercase tracking-[0.08em] text-[var(--swiss-text)] underline underline-offset-4 hover:text-[var(--swiss-black)]"
+                            >
+                              Use direct browser download
+                            </a>
                           </div>
                         </div>
                       </div>
