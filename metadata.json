@@ -1,0 +1,6 @@
+{
+  "name": "InstaSaver",
+  "description": "A minimalist Swiss-style Progressive Web App for saving Instagram videos locally in high quality with offline playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

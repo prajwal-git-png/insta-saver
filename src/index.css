@@ -1,0 +1,167 @@
+@import "tailwindcss";
+
+:root {
+  --swiss-black: #000000;
+  --swiss-white: #FFFFFF;
+  --swiss-paper: #F5F1E8; /* alternate section bands */
+  --swiss-grey: #808080; /* dividers and disabled states only, never text */
+  --swiss-tan: #B38B6D; /* sparing accent rules and hovers, never text */
+  --swiss-text: #4B5563; /* secondary text */
+  --swiss-rule: #E5E7EB; /* 1px section dividers */
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--swiss-white);
+    color: var(--swiss-black);
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  section + section {
+    border-top: 1px solid var(--swiss-rule);
+  }
+
+  h1,
+  h2 {
+    font-weight: 300;
+    letter-spacing: -0.01em;
+    line-height: 1.1;
+    text-wrap: balance;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid var(--swiss-black);
+    outline-offset: 3px;
+  }
+}
+
+.swiss-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 1.5rem;
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem;
+}
+
+@media (min-width: 768px) {
+  .swiss-grid {
+    gap: 2rem;
+    padding: 4.5rem 2rem;
+  }
+}
+
+.band {
+  background: var(--swiss-paper);
+}
+
+.eyebrow {
+  font-size: 0.75rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--swiss-text);
+  font-weight: 500;
+}
+
+/* Thin 2px black top rules replace card borders and shadows */
+.card {
+  border-top: 2px solid var(--swiss-black);
+  padding-top: 1.5rem;
+  color: var(--swiss-text);
+  transition: border-color 200ms ease;
+}
+
+.card:hover {
+  border-top-color: var(--swiss-tan);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0.875rem 1.75rem;
+  border: 1px solid var(--swiss-black);
+  border-radius: 0;
+  background: var(--swiss-black);
+  color: var(--swiss-white);
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease;
+}
+
+.button:hover:not(:disabled) {
+  background: #1F2937;
+}
+
+.button:disabled {
+  background: var(--swiss-grey);
+  border-color: var(--swiss-grey);
+  color: var(--swiss-white);
+  cursor: not-allowed;
+}
+
+.button--outline {
+  background: transparent;
+  color: var(--swiss-black);
+}
+
+.button--outline:hover:not(:disabled) {
+  background: var(--swiss-black);
+  color: var(--swiss-white);
+}
+
+.button--outline:disabled {
+  background: transparent;
+  border-color: var(--swiss-grey);
+  color: var(--swiss-text);
+}
+
+.swiss-input {
+  width: 100%;
+  min-height: 48px;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--swiss-black);
+  border-radius: 0;
+  background: var(--swiss-white);
+  color: var(--swiss-black);
+  font-size: 1rem;
+  transition: border-color 200ms ease;
+}
+
+.swiss-input::placeholder {
+  color: var(--swiss-text);
+}
+
+.swiss-input:focus {
+  border-color: var(--swiss-black);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card,
+  .button,
+  .swiss-input,
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
