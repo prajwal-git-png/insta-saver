@@ -1,4 +1,4 @@
-import {Download, Share2, Trash2, X} from 'lucide-react';
+import {Check, Download, Edit3, Share2, Trash2, X} from 'lucide-react';
 import {useEffect, useState} from 'react';
 import {
   buildSafeFilename,
@@ -8,6 +8,7 @@ import {
   getVaultMediaBlob,
   shareMediaFile,
   triggerBlobDownload,
+  updateVaultItemMeta,
 } from '../lib/vaultDb';
 import type {VaultItemMeta} from '../types/media';
 
@@ -15,12 +16,14 @@ interface VideoPlayerModalProps {
   item: VaultItemMeta | null;
   onClose: () => void;
   onDelete: (id: string) => Promise<void>;
+  onUpdated: (item: VaultItemMeta) => void;
 }
 
 export function VideoPlayerModal({
   item,
   onClose,
   onDelete,
+  onUpdated,
 }: VideoPlayerModalProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -28,6 +31,12 @@ export function VideoPlayerModal({
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
+
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftAuthor, setDraftAuthor] = useState('');
+  const [draftNotes, setDraftNotes] = useState('');
+
   const shareSupported = canShareFiles();
 
   useEffect(() => {
@@ -37,8 +46,14 @@ export function VideoPlayerModal({
       setError(null);
       setConfirmDelete(false);
       setActionMessage(null);
+      setEditing(false);
       return;
     }
+
+    setDraftTitle(item.title);
+    setDraftAuthor(item.author);
+    setDraftNotes(item.notes || '');
+    setEditing(false);
 
     let cancelled = false;
     let activeUrl: string | null = null;
@@ -91,7 +106,7 @@ export function VideoPlayerModal({
   const handleDownload = () => {
     if (!blob) return;
     triggerBlobDownload(blob, filename);
-    setActionMessage('File exported to your device downloads.');
+    setActionMessage('Saved copy to your device downloads.');
   };
 
   const handleShare = async () => {
@@ -103,6 +118,20 @@ export function VideoPlayerModal({
       triggerBlobDownload(blob, filename);
       setActionMessage('Direct share unavailable — file downloaded instead.');
     }
+  };
+
+  const handleSaveDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const updated = await updateVaultItemMeta(item.id, {
+      title: draftTitle,
+      author: draftAuthor,
+      notes: draftNotes,
+    });
+    if (updated) {
+      onUpdated(updated);
+      setActionMessage('Details updated locally.');
+    }
+    setEditing(false);
   };
 
   const handleConfirmDelete = async () => {
@@ -122,10 +151,8 @@ export function VideoPlayerModal({
     >
       <div className="w-full max-w-3xl bg-[var(--swiss-white)] border-t-2 border-[var(--swiss-black)] sm:my-auto max-h-[95vh] flex flex-col">
         <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-[var(--swiss-rule)]">
-          <div className="min-w-0">
-            <p className="eyebrow">
-              {item.sourceKind === 'instagram' ? 'Saved Offline' : 'Local Import'}
-            </p>
+          <div className="min-w-0 flex-1">
+            <p className="eyebrow">Offline Copy</p>
             <h2
               id="vault-player-title"
               className="mt-1 text-xl sm:text-2xl truncate text-[var(--swiss-black)]"
@@ -154,20 +181,30 @@ export function VideoPlayerModal({
               <span>{formatBytes(item.sizeBytes)}</span>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close player"
-            className="min-h-[44px] min-w-[44px] shrink-0 flex items-center justify-center border border-[var(--swiss-rule)] hover:border-[var(--swiss-black)] transition-colors"
-          >
-            <X className="h-5 w-5" aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setEditing((prev) => !prev)}
+              aria-label="Edit details"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-[var(--swiss-rule)] hover:border-[var(--swiss-black)] transition-colors"
+            >
+              <Edit3 className="h-4 w-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close player"
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center border border-[var(--swiss-rule)] hover:border-[var(--swiss-black)] transition-colors"
+            >
+              <X className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
-        <div className="bg-[var(--swiss-black)] flex items-center justify-center min-h-[240px] max-h-[58vh] overflow-hidden">
+        <div className="bg-[var(--swiss-black)] flex items-center justify-center min-h-[220px] max-h-[54vh] overflow-hidden">
           {loading && (
             <p className="text-xs uppercase tracking-[0.1em] text-[var(--swiss-white)] py-16">
-              Loading local media…
+              Loading media…
             </p>
           )}
           {!loading && error && (
@@ -181,23 +218,81 @@ export function VideoPlayerModal({
               controls
               playsInline
               autoPlay
-              className="w-full max-h-[58vh] object-contain bg-black"
+              className="w-full max-h-[54vh] object-contain bg-black"
             />
           )}
           {!loading && !error && objectUrl && item.type === 'image' && (
             <img
               src={objectUrl}
               alt={item.title}
-              className="w-full max-h-[58vh] object-contain bg-black"
+              className="w-full max-h-[54vh] object-contain bg-black"
             />
           )}
         </div>
 
-        <div className="px-5 py-4 border-t border-[var(--swiss-rule)] pb-safe">
-          {item.caption && (
-            <p className="text-sm text-[var(--swiss-text)] line-clamp-2 mb-4">
-              {item.caption}
-            </p>
+        <div className="px-5 py-4 border-t border-[var(--swiss-rule)] pb-safe overflow-y-auto">
+          {editing ? (
+            <form onSubmit={(e) => void handleSaveDetails(e)} className="space-y-3 mb-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-title" className="eyebrow block mb-1">
+                    Title
+                  </label>
+                  <input
+                    id="edit-title"
+                    type="text"
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    className="swiss-input min-h-[42px] text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-author" className="eyebrow block mb-1">
+                    Creator
+                  </label>
+                  <input
+                    id="edit-author"
+                    type="text"
+                    value={draftAuthor}
+                    onChange={(e) => setDraftAuthor(e.target.value)}
+                    placeholder="username"
+                    className="swiss-input min-h-[42px] text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="edit-notes" className="eyebrow block mb-1">
+                  Note
+                </label>
+                <input
+                  id="edit-notes"
+                  type="text"
+                  value={draftNotes}
+                  onChange={(e) => setDraftNotes(e.target.value)}
+                  placeholder="Optional caption or reminder"
+                  className="swiss-input min-h-[42px] text-sm"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button type="submit" className="button min-h-[42px] py-2 px-4">
+                  <Check className="h-4 w-4" aria-hidden="true" />
+                  <span>Save Details</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="button button--outline min-h-[42px] py-2 px-4"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          ) : (
+            item.notes && (
+              <p className="text-sm text-[var(--swiss-text)] mb-4">
+                {item.notes}
+              </p>
+            )
           )}
 
           {actionMessage && (

@@ -1,34 +1,8 @@
-export interface MediaVariant {
-  id: string;
-  label: string;
-  url: string;
-  width: number;
-  height: number;
-  mimeType: string;
-  isVideo: boolean;
-}
-
-export interface ResolvedMediaItem {
-  id: string;
-  shortcode: string;
-  type: 'video' | 'image';
-  title: string;
-  author: string;
-  caption: string;
-  thumbnailUrl: string;
-  durationSec: number | null;
-  width: number;
-  height: number;
-  variants: MediaVariant[];
-  sourceUrl: string;
-  fetchedAt: number;
-}
-
 export interface VaultItemMeta {
   id: string;
   title: string;
   author: string;
-  caption: string;
+  notes: string;
   type: 'video' | 'image';
   qualityLabel: string;
   width: number;
@@ -37,7 +11,6 @@ export interface VaultItemMeta {
   mimeType: string;
   sizeBytes: number;
   sourceUrl: string;
-  sourceKind: 'instagram' | 'local';
   savedAt: number;
   hasThumbnail: boolean;
 }
@@ -47,15 +20,15 @@ export interface VaultRecord extends VaultItemMeta {
   thumbnailBlob?: Blob;
 }
 
-export interface DownloadProgress {
-  loadedBytes: number;
-  totalBytes: number;
-  percent: number | null;
-  speedBps: number;
-  phase: 'connecting' | 'downloading' | 'saving';
+export interface SavedLink {
+  id: string;
+  url: string;
+  label: string;
+  kind: 'reel' | 'post' | 'tv' | 'direct' | 'link';
+  savedAt: number;
 }
 
-export type AppView = 'save' | 'vault' | 'guide';
+export type AppView = 'save' | 'vault' | 'install';
 
 export interface StorageSummary {
   usedBytes: number;

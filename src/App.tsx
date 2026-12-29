@@ -2,9 +2,11 @@ import {
   Archive,
   Check,
   ClipboardPaste,
-  Download,
+  Copy,
+  ExternalLink,
   HardDrive,
   Link2,
+  Plus,
   Search,
   Smartphone,
   Trash2,
@@ -16,73 +18,30 @@ import {OfflineBanner} from './components/OfflineBanner';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {VaultCard} from './components/VaultCard';
 import {VideoPlayerModal} from './components/VideoPlayerModal';
-import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {
-  buildSafeFilename,
   clearVault,
   deleteVaultItem,
   extractLocalFileDetails,
   formatBytes,
-  formatDuration,
   getStorageSummary,
   listVaultItems,
+  loadSavedLinks,
+  parseLinkInfo,
+  persistSavedLinks,
   saveToVault,
-  triggerBlobDownload,
 } from './lib/vaultDb';
 import type {
   AppView,
-  DownloadProgress,
-  MediaVariant,
-  ResolvedMediaItem,
+  SavedLink,
   StorageSummary,
   VaultItemMeta,
 } from './types/media';
 
-function extractInstagramLinkFromText(text: string): string | null {
-  const match = text.match(
-    /https?:\/\/(?:www\.|m\.)?(?:instagram\.com|instagr\.am)\/[^\s"'<>]+/i,
-  );
-  return match ? match[0] : null;
-}
-
-function buildProxyVideoUrl(
-  remoteUrl: string,
-  filename?: string,
-  download?: boolean,
-): string {
-  const params = new URLSearchParams({url: remoteUrl});
-  if (filename) params.set('filename', filename);
-  if (download) params.set('download', '1');
-  return `/api/download?${params.toString()}`;
-}
-
-function buildProxyThumbUrl(remoteUrl: string): string {
-  const params = new URLSearchParams({url: remoteUrl});
-  return `/api/thumbnail?${params.toString()}`;
-}
-
 export default function App() {
-  const isOnline = useOnlineStatus();
   const {isInstalled} = usePWAInstall();
 
   const [view, setView] = useState<AppView>('save');
-  const [urlInput, setUrlInput] = useState('');
-  const [resolving, setResolving] = useState(false);
-  const [resolveError, setResolveError] = useState<string | null>(null);
-  const [resolved, setResolved] = useState<ResolvedMediaItem | null>(null);
-  const [selectedVariantId, setSelectedVariantId] = useState<string>('');
-  const [previewFailed, setPreviewFailed] = useState(false);
-
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [activeAction, setActiveAction] = useState<'device' | 'vault' | null>(
-    null,
-  );
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [importing, setImporting] = useState(false);
-
   const [vaultItems, setVaultItems] = useState<VaultItemMeta[]>([]);
   const [vaultLoading, setVaultLoading] = useState(true);
   const [storageSummary, setStorageSummary] = useState<StorageSummary>({
@@ -91,12 +50,28 @@ export default function App() {
     vaultBytes: 0,
     itemCount: 0,
   });
+
+  const [savedLinks, setSavedLinks] = useState<SavedLink[]>(() =>
+    loadSavedLinks(),
+  );
+  const [linkInput, setLinkInput] = useState('');
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [importing, setImporting] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+
   const [vaultFilter, setVaultFilter] = useState<'all' | 'video' | 'image'>(
     'all',
   );
   const [vaultSearch, setVaultSearch] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [playingItem, setPlayingItem] = useState<VaultItemMeta | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshVault = useCallback(async () => {
     try {
@@ -115,380 +90,185 @@ export default function App() {
     void refreshVault();
   }, [refreshVault]);
 
-  // Cancel any in-flight stream on unmount
-  useEffect(() => {
-    return () => {
-      if (abortRef.current) abortRef.current.abort();
-    };
-  }, []);
-
-  const selectedVariant: MediaVariant | null = useMemo(() => {
-    if (!resolved || resolved.variants.length === 0) return null;
-    return (
-      resolved.variants.find((v) => v.id === selectedVariantId) ||
-      resolved.variants[0]
-    );
-  }, [resolved, selectedVariantId]);
-
-  const handleResolve = useCallback(
-    async (explicitUrl?: string) => {
-      const raw = (explicitUrl ?? urlInput).trim();
-      setStatusNotice(null);
-      setResolveError(null);
-      setPreviewFailed(false);
-
-      if (!raw) {
-        setResolveError('Paste an Instagram reel or post link to continue.');
+  const addLinkBookmark = useCallback(
+    (raw: string) => {
+      setLinkError(null);
+      setLinkNotice(null);
+      const parsed = parseLinkInfo(raw);
+      if (!parsed) {
+        setLinkError('Paste a valid web or Instagram link.');
         return;
       }
 
-      if (!isOnline) {
-        setResolveError(
-          'You are currently offline. Open the Vault to play saved videos, or reconnect to fetch new links.',
-        );
-        return;
-      }
+      setSavedLinks((prev) => {
+        const deduped = prev.filter((item) => item.url !== parsed.url);
+        const next: SavedLink[] = [
+          {
+            id: `lnk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            url: parsed.url,
+            label: parsed.label,
+            kind: parsed.kind,
+            savedAt: Date.now(),
+          },
+          ...deduped,
+        ].slice(0, 100);
+        persistSavedLinks(next);
+        return next;
+      });
 
-      const extracted = extractInstagramLinkFromText(raw) || raw;
-      setUrlInput(extracted);
-      setResolving(true);
-      setResolved(null);
-
-      const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 25_000);
-
-      try {
-        const response = await fetch('/api/resolve', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({url: extracted}),
-          signal: controller.signal,
-        });
-
-        const contentType = (
-          response.headers.get('content-type') || ''
-        ).toLowerCase();
-        if (!contentType.includes('application/json')) {
-          setResolveError(
-            `The media service returned an unexpected response (HTTP ${response.status}). Please redeploy or refresh and try again.`,
-          );
-          return;
-        }
-
-        const data = (await response.json()) as {
-          media?: ResolvedMediaItem;
-          error?: string;
-        };
-
-        if (!response.ok || !data.media) {
-          setResolveError(
-            data.error ||
-              'Could not load media from this link. Check that the post is public and try again.',
-          );
-          return;
-        }
-
-        setResolved(data.media);
-        setSelectedVariantId(data.media.variants[0]?.id || '');
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          setResolveError(
-            'The request timed out while fetching the link. Please try again.',
-          );
-        } else {
-          setResolveError(
-            'Could not connect to the media service. Check your connection and try again.',
-          );
-        }
-      } finally {
-        window.clearTimeout(timeoutId);
-        setResolving(false);
-      }
+      setLinkInput('');
+      setLinkNotice('Saved link locally on your device.');
     },
-    [urlInput, isOnline],
+    [],
   );
 
-  // Handle Android PWA Share Target launch query parameters
+  // Handle Android PWA Share Target launch query parameters (zero API)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const sharedUrl =
+    const sharedText =
       params.get('url') || params.get('text') || params.get('title') || '';
-    if (!sharedUrl) return;
-    const found = extractInstagramLinkFromText(sharedUrl);
-    if (found) {
-      window.history.replaceState({}, '', window.location.pathname);
-      setUrlInput(found);
+    if (!sharedText) return;
+    window.history.replaceState({}, '', window.location.pathname);
+    const parsed = parseLinkInfo(sharedText);
+    if (parsed) {
+      addLinkBookmark(parsed.url);
       setView('save');
-      if (navigator.onLine) {
-        void handleResolve(found);
-      }
     }
-  }, [handleResolve]);
+  }, [addLinkBookmark]);
 
-  const handlePaste = async () => {
-    setResolveError(null);
+  const saveFilesList = useCallback(
+    async (files: FileList | File[]) => {
+      const fileArray = Array.from(files).filter(
+        (file) =>
+          file.type.startsWith('video/') || file.type.startsWith('image/'),
+      );
+      if (fileArray.length === 0) {
+        setErrorNotice('Please choose a video or image file.');
+        return;
+      }
+
+      setImporting(true);
+      setErrorNotice(null);
+      setStatusNotice(null);
+
+      let savedCount = 0;
+      let totalBytes = 0;
+
+      try {
+        for (const file of fileArray) {
+          const details = await extractLocalFileDetails(file);
+          const isVideo = file.type.startsWith('video/');
+          const qualityLabel =
+            details.height >= 1080 || details.width >= 1920
+              ? '1080p HD'
+              : details.height >= 720 || details.width >= 1280
+                ? '720p HD'
+                : 'Original';
+
+          const cleanTitle =
+            file.name
+              .replace(/\.[^.]+$/, '')
+              .replace(/[_-]+/g, ' ')
+              .trim() || (isVideo ? 'Saved Video' : 'Saved Photo');
+
+          await saveToVault({
+            id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            title: cleanTitle,
+            author: 'device',
+            notes: '',
+            type: isVideo ? 'video' : 'image',
+            qualityLabel,
+            width: details.width,
+            height: details.height,
+            durationSec: details.durationSec,
+            mimeType: file.type || (isVideo ? 'video/mp4' : 'image/jpeg'),
+            sizeBytes: file.size,
+            sourceUrl: '',
+            savedAt: Date.now(),
+            hasThumbnail: Boolean(details.thumbnailBlob),
+            mediaBlob: file,
+            thumbnailBlob: details.thumbnailBlob,
+          });
+          savedCount += 1;
+          totalBytes += file.size;
+        }
+
+        await refreshVault();
+        setStatusNotice(
+          `Saved ${savedCount} ${savedCount === 1 ? 'file' : 'files'} (${formatBytes(totalBytes)}) for offline playback.`,
+        );
+      } catch (err) {
+        setErrorNotice(
+          err instanceof Error
+            ? err.message
+            : 'Could not save the selected file.',
+        );
+      } finally {
+        setImporting(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    },
+    [refreshVault],
+  );
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void saveFilesList(e.target.files);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void saveFilesList(e.dataTransfer.files);
+    }
+  };
+
+  const handlePasteLink = async () => {
+    setLinkError(null);
     try {
       const clip = await navigator.clipboard.readText();
       if (!clip.trim()) {
-        setResolveError('Clipboard is empty. Copy an Instagram link first.');
+        setLinkError('Clipboard is empty. Copy a link first.');
         return;
       }
-      const found = extractInstagramLinkFromText(clip) || clip.trim();
-      setUrlInput(found);
+      setLinkInput(clip.trim());
     } catch {
-      setResolveError(
-        'Clipboard access was blocked. Long-press inside the field to paste.',
-      );
+      setLinkError('Long-press inside the field to paste.');
     }
   };
 
-  const handleCancelDownload = () => {
-    if (abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-    }
-    setProgress(null);
-    setActiveAction(null);
-    setStatusNotice('Download cancelled.');
-  };
-
-  const streamVariantToBlob = async (
-    variant: MediaVariant,
-    filename: string,
-    signal: AbortSignal,
-  ): Promise<Blob> => {
-    setProgress({
-      loadedBytes: 0,
-      totalBytes: 0,
-      percent: null,
-      speedBps: 0,
-      phase: 'connecting',
-    });
-
-    const proxyUrl = buildProxyVideoUrl(variant.url, filename, false);
-    const response = await fetch(proxyUrl, {signal});
-
-    if (!response.ok) {
-      let errMsg = 'Media download failed. Please resolve the link again.';
-      try {
-        const body = (await response.json()) as {error?: string};
-        if (body?.error) errMsg = body.error;
-      } catch {
-        // Keep default message
-      }
-      throw new Error(errMsg);
-    }
-
-    const totalBytes = Number(response.headers.get('content-length') || 0);
-    const contentType =
-      response.headers.get('content-type') || variant.mimeType || 'video/mp4';
-
-    if (!response.body) {
-      const fallbackBlob = await response.blob();
-      setProgress({
-        loadedBytes: fallbackBlob.size,
-        totalBytes: fallbackBlob.size,
-        percent: 100,
-        speedBps: 0,
-        phase: 'saving',
-      });
-      return fallbackBlob;
-    }
-
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loadedBytes = 0;
-    const startedAt = performance.now();
-    let lastUiUpdate = 0;
-
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loadedBytes += value.byteLength;
-        const now = performance.now();
-        if (now - lastUiUpdate > 80) {
-          lastUiUpdate = now;
-          const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
-          setProgress({
-            loadedBytes,
-            totalBytes,
-            percent:
-              totalBytes > 0
-                ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100))
-                : null,
-            speedBps: loadedBytes / elapsedSec,
-            phase: 'downloading',
-          });
-        }
-      }
-    }
-
-    setProgress({
-      loadedBytes,
-      totalBytes: totalBytes || loadedBytes,
-      percent: 100,
-      speedBps: 0,
-      phase: 'saving',
-    });
-
-    const parts: BlobPart[] = chunks.map(
-      (c) =>
-        c.buffer.slice(c.byteOffset, c.byteOffset + c.byteLength) as ArrayBuffer,
-    );
-    return new Blob(parts, {type: contentType});
-  };
-
-  const handleSave = async (target: 'device' | 'vault') => {
-    if (!resolved || !selectedVariant) return;
-    if (abortRef.current) abortRef.current.abort();
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setActiveAction(target);
-    setResolveError(null);
-    setStatusNotice(null);
-
-    const filename = buildSafeFilename(
-      resolved.title,
-      resolved.author,
-      selectedVariant.mimeType,
-    );
-
+  const handleCopyLink = async (link: SavedLink) => {
     try {
-      const mediaBlob = await streamVariantToBlob(
-        selectedVariant,
-        filename,
-        controller.signal,
-      );
-
-      if (target === 'device') {
-        triggerBlobDownload(mediaBlob, filename);
-        setStatusNotice(
-          `Saved ${filename} (${formatBytes(mediaBlob.size)}) to your device downloads.`,
-        );
-      } else {
-        let thumbBlob: Blob | undefined;
-        if (resolved.thumbnailUrl) {
-          try {
-            const thumbRes = await fetch(
-              buildProxyThumbUrl(resolved.thumbnailUrl),
-              {signal: controller.signal},
-            );
-            if (thumbRes.ok) {
-              thumbBlob = await thumbRes.blob();
-            }
-          } catch {
-            // Thumbnail is optional for offline saving
-          }
-        }
-
-        const recordId = `ig-${resolved.shortcode}-${selectedVariant.id}-${Date.now()}`;
-        await saveToVault({
-          id: recordId,
-          title: resolved.title,
-          author: resolved.author,
-          caption: resolved.caption,
-          type: resolved.type,
-          qualityLabel: selectedVariant.label,
-          width: selectedVariant.width || resolved.width,
-          height: selectedVariant.height || resolved.height,
-          durationSec: resolved.durationSec,
-          mimeType: mediaBlob.type || selectedVariant.mimeType,
-          sizeBytes: mediaBlob.size,
-          sourceUrl: resolved.sourceUrl,
-          sourceKind: 'instagram',
-          savedAt: Date.now(),
-          hasThumbnail: Boolean(thumbBlob),
-          mediaBlob,
-          thumbnailBlob: thumbBlob,
-        });
-        await refreshVault();
-        setStatusNotice(
-          `Saved offline to Vault (${formatBytes(mediaBlob.size)}). Available without internet.`,
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        return;
-      }
-      setResolveError(
-        err instanceof Error
-          ? err.message
-          : 'Could not save this video. Please try again.',
-      );
-    } finally {
-      abortRef.current = null;
-      setProgress(null);
-      setActiveAction(null);
+      await navigator.clipboard.writeText(link.url);
+      setCopiedId(link.id);
+      window.setTimeout(() => {
+        setCopiedId((current) => (current === link.id ? null : current));
+      }, 1500);
+    } catch {
+      setLinkError('Copy blocked by browser.');
     }
   };
 
-  const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    setImporting(true);
-    setStatusNotice(null);
-    setResolveError(null);
-
-    let savedCount = 0;
-    try {
-      for (const file of Array.from(files)) {
-        if (!file.type.startsWith('video/') && !file.type.startsWith('image/')) {
-          continue;
-        }
-        const details = await extractLocalFileDetails(file);
-        const isVideo = file.type.startsWith('video/');
-        const label =
-          details.height >= 1080 || details.width >= 1920
-            ? '1080p Local'
-            : details.height >= 720 || details.width >= 1280
-              ? '720p Local'
-              : 'Original File';
-
-        await saveToVault({
-          id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          title: file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '),
-          author: 'device',
-          caption: '',
-          type: isVideo ? 'video' : 'image',
-          qualityLabel: label,
-          width: details.width,
-          height: details.height,
-          durationSec: details.durationSec,
-          mimeType: file.type || (isVideo ? 'video/mp4' : 'image/jpeg'),
-          sizeBytes: file.size,
-          sourceUrl: '',
-          sourceKind: 'local',
-          savedAt: Date.now(),
-          hasThumbnail: Boolean(details.thumbnailBlob),
-          mediaBlob: file,
-          thumbnailBlob: details.thumbnailBlob,
-        });
-        savedCount += 1;
-      }
-      await refreshVault();
-      if (savedCount > 0) {
-        setStatusNotice(
-          `Imported ${savedCount} ${savedCount === 1 ? 'file' : 'files'} into your offline vault.`,
-        );
-      }
-    } catch (err) {
-      setResolveError(
-        err instanceof Error
-          ? err.message
-          : 'Could not import the selected file.',
-      );
-    } finally {
-      setImporting(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+  const handleDeleteLink = (id: string) => {
+    setSavedLinks((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      persistSavedLinks(next);
+      return next;
+    });
   };
 
   const handleDeleteItem = async (id: string) => {
     await deleteVaultItem(id);
     await refreshVault();
+  };
+
+  const handleUpdatedItem = (updated: VaultItemMeta) => {
+    setVaultItems((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item)),
+    );
+    setPlayingItem(updated);
   };
 
   const handleClearVault = async () => {
@@ -505,7 +285,7 @@ export default function App() {
       return (
         item.title.toLowerCase().includes(q) ||
         item.author.toLowerCase().includes(q) ||
-        item.caption.toLowerCase().includes(q)
+        (item.notes || '').toLowerCase().includes(q)
       );
     });
   }, [vaultItems, vaultFilter, vaultSearch]);
@@ -525,6 +305,15 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--swiss-white)] text-[var(--swiss-black)]">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,image/*"
+        multiple
+        onChange={handleFileChange}
+        className="sr-only"
+      />
+
       {/* Sticky Top Header — Compact 56px Swiss 3-Zone Bar */}
       <header className="sticky top-0 z-40 h-14 bg-[var(--swiss-white)] border-b border-[var(--swiss-rule)] px-5 md:px-8">
         <div className="max-w-[72rem] mx-auto h-full flex items-center justify-between gap-8">
@@ -548,7 +337,7 @@ export default function App() {
               [
                 ['save', 'Save'],
                 ['vault', `Vault (${vaultItems.length})`],
-                ['guide', 'Install'],
+                ['install', 'Install'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -577,398 +366,289 @@ export default function App() {
       <main id="top" className="flex-1 pb-20 md:pb-0">
         {view === 'save' && (
           <>
-            {/* Section 1: Hero & Video Link Saver */}
+            {/* Section 1: Zero-API Local Video & Photo Saver */}
             <section className="bg-[var(--swiss-white)]">
               <div className="swiss-grid items-start">
                 <div className="col-span-12 lg:col-span-5 lg:pr-4">
-                  <p className="eyebrow">Local Video Archive</p>
+                  <p className="eyebrow">Offline Media Vault</p>
                   <h1 className="mt-4 text-[clamp(2.25rem,4.5vw,3.5rem)] text-[var(--swiss-black)]">
-                    Save Instagram videos locally.
+                    Save videos directly on your device.
                   </h1>
                   <p className="mt-5 text-[15px] text-[var(--swiss-text)] max-w-[38ch]">
-                    Paste any public reel, video, or post URL to download the
-                    highest available MP4 directly to your device or store it
-                    for offline playback.
+                    Store reels, videos, and photos at original quality inside
+                    your private offline vault. No API, no servers, no waiting.
                   </p>
                 </div>
 
                 <div className="col-span-12 lg:col-span-7">
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDrop}
+                    className={`card transition-colors ${
+                      isDragging ? 'border-t-[var(--swiss-tan)] bg-[var(--swiss-paper)] px-5 pb-6' : ''
+                    }`}
+                  >
+                    <p className="eyebrow">Add Media</p>
+                    <h2 className="mt-2 text-2xl sm:text-3xl text-[var(--swiss-black)]">
+                      {importing
+                        ? 'Saving to device…'
+                        : 'Select video or photo files'}
+                    </h2>
+                    <p className="mt-3 text-sm text-[var(--swiss-text)] max-w-[46ch]">
+                      Choose one or more files from your phone gallery or
+                      downloads folder. Original resolution is preserved with
+                      instant offline playback and one-tap export.
+                    </p>
+
+                    <div className="mt-6 flex flex-col sm:flex-row gap-3">
+                      <button
+                        type="button"
+                        disabled={importing}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="button w-full sm:w-auto sm:min-w-[220px]"
+                      >
+                        <Upload className="h-4 w-4" aria-hidden="true" />
+                        <span>
+                          {importing ? 'Saving…' : 'Choose Files'}
+                        </span>
+                      </button>
+
+                      {vaultItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setView('vault')}
+                          className="button button--outline w-full sm:w-auto"
+                        >
+                          <Archive className="h-4 w-4" aria-hidden="true" />
+                          <span>Open Vault ({vaultItems.length})</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="mt-4 text-xs text-[var(--swiss-text)]">
+                      Supports MP4, MOV, WebM, JPG, PNG, and WebP · Drag and
+                      drop on desktop
+                    </p>
+
+                    {errorNotice && (
+                      <div
+                        role="alert"
+                        className="mt-5 pt-4 border-t border-[var(--swiss-black)] text-sm text-[var(--swiss-black)]"
+                      >
+                        {errorNotice}
+                      </div>
+                    )}
+
+                    {statusNotice && !errorNotice && (
+                      <div
+                        role="status"
+                        className="mt-5 pt-4 border-t border-[var(--swiss-tan)] text-sm text-[var(--swiss-black)] flex items-center justify-between gap-3 flex-wrap"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Check
+                            className="h-4 w-4 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>{statusNotice}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setView('vault')}
+                          className="text-xs uppercase tracking-[0.08em] underline underline-offset-4 hover:text-[var(--swiss-text)]"
+                        >
+                          View in Vault
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Section 2: Paper Band — Saved Links Queue & Metrics */}
+            <section className="band">
+              <div className="swiss-grid items-start">
+                <div className="col-span-12 lg:col-span-7">
                   <div className="card">
+                    <p className="eyebrow">Link Bookmarks</p>
+                    <h2 className="mt-2 text-2xl text-[var(--swiss-black)]">
+                      Keep Instagram links for later.
+                    </h2>
+                    <p className="mt-2 text-sm text-[var(--swiss-text)] max-w-[50ch]">
+                      Paste any reel, post, or direct media link to bookmark it
+                      offline in your list. On Android, you can also share links
+                      straight from Instagram to InstaSaver.
+                    </p>
+
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void handleResolve();
+                        addLinkBookmark(linkInput);
                       }}
+                      className="mt-5 flex flex-col sm:flex-row gap-3"
                       noValidate
                     >
-                      <label
-                        htmlFor="insta-url-input"
-                        className="eyebrow block mb-3"
-                      >
-                        Instagram URL
-                      </label>
+                      <div className="relative flex-1">
+                        <input
+                          type="url"
+                          inputMode="url"
+                          autoComplete="off"
+                          autoCapitalize="none"
+                          value={linkInput}
+                          onChange={(e) => setLinkInput(e.target.value)}
+                          placeholder="https://www.instagram.com/reel/..."
+                          aria-label="Instagram or media link"
+                          className="swiss-input pr-11"
+                        />
+                        {linkInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLinkInput('');
+                              setLinkError(null);
+                            }}
+                            aria-label="Clear link field"
+                            className="absolute right-0 top-0 h-12 w-11 flex items-center justify-center text-[var(--swiss-text)] hover:text-[var(--swiss-black)]"
+                          >
+                            <X className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
 
-                      <div className="flex flex-col sm:flex-row gap-3">
-                        <div className="relative flex-1">
-                          <input
-                            id="insta-url-input"
-                            type="url"
-                            inputMode="url"
-                            autoComplete="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={urlInput}
-                            onChange={(e) => setUrlInput(e.target.value)}
-                            placeholder="https://www.instagram.com/reel/..."
-                            className="swiss-input pr-11"
-                          />
-                          {urlInput && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setUrlInput('');
-                                setResolveError(null);
-                                setResolved(null);
-                                setStatusNotice(null);
-                              }}
-                              aria-label="Clear URL field"
-                              className="absolute right-0 top-0 h-12 w-11 flex items-center justify-center text-[var(--swiss-text)] hover:text-[var(--swiss-black)]"
-                            >
-                              <X className="h-4 w-4" aria-hidden="true" />
-                            </button>
-                          )}
-                        </div>
-
+                      <div className="flex gap-2">
                         <button
                           type="button"
-                          onClick={() => void handlePaste()}
-                          className="button button--outline sm:w-auto"
+                          onClick={() => void handlePasteLink()}
+                          aria-label="Paste from clipboard"
+                          className="button button--outline min-w-[48px] px-3.5"
                         >
                           <ClipboardPaste
                             className="h-4 w-4"
                             aria-hidden="true"
                           />
-                          <span>Paste</span>
                         </button>
-                      </div>
-
-                      <div className="mt-4 flex flex-col sm:flex-row gap-3">
-                        <button
-                          type="submit"
-                          disabled={resolving || !isOnline}
-                          className="button w-full sm:w-auto sm:min-w-[200px]"
-                        >
-                          <Link2 className="h-4 w-4" aria-hidden="true" />
-                          <span>
-                            {resolving ? 'Fetching…' : 'Fetch Media'}
-                          </span>
+                        <button type="submit" className="button flex-1 sm:flex-none">
+                          <Plus className="h-4 w-4" aria-hidden="true" />
+                          <span>Save Link</span>
                         </button>
                       </div>
                     </form>
 
-                    {resolveError && (
-                      <div
+                    {linkError && (
+                      <p
                         role="alert"
-                        className="mt-5 pt-4 border-t border-[var(--swiss-black)] text-sm text-[var(--swiss-black)]"
+                        className="mt-3 text-xs text-[var(--swiss-black)]"
                       >
-                        <span className="font-medium uppercase tracking-[0.08em] text-xs mr-2">
-                          Notice
-                        </span>
-                        <span className="text-[var(--swiss-text)]">
-                          {resolveError}
-                        </span>
-                      </div>
+                        {linkError}
+                      </p>
                     )}
 
-                    {statusNotice && !resolveError && (
-                      <div
+                    {linkNotice && !linkError && (
+                      <p
                         role="status"
-                        className="mt-5 pt-4 border-t border-[var(--swiss-tan)] text-sm text-[var(--swiss-black)] flex items-start gap-2.5"
+                        className="mt-3 text-xs text-[var(--swiss-black)]"
                       >
-                        <Check
-                          className="h-4 w-4 shrink-0 mt-0.5"
-                          aria-hidden="true"
-                        />
-                        <span>{statusNotice}</span>
-                      </div>
+                        {linkNotice}
+                      </p>
                     )}
 
-                    {/* Active Download Progress */}
-                    {progress && (
-                      <div className="mt-6 pt-5 border-t border-[var(--swiss-rule)]">
-                        <div className="flex items-baseline justify-between gap-4 text-xs tabular-nums">
-                          <span className="uppercase tracking-[0.08em] font-medium text-[var(--swiss-black)]">
-                            {progress.phase === 'connecting'
-                              ? 'Connecting to stream'
-                              : progress.phase === 'saving'
-                                ? 'Writing file'
-                                : activeAction === 'vault'
-                                  ? 'Saving offline'
-                                  : 'Downloading MP4'}
-                          </span>
-                          <span className="text-[var(--swiss-text)]">
-                            {progress.percent !== null
-                              ? `${progress.percent}%`
-                              : formatBytes(progress.loadedBytes)}
-                            {progress.totalBytes > 0 &&
-                              ` · ${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)}`}
-                            {progress.speedBps > 0 &&
-                              ` · ${formatBytes(progress.speedBps)}/s`}
-                          </span>
-                        </div>
-                        <div className="mt-2.5 h-1 w-full bg-[var(--swiss-rule)] overflow-hidden">
-                          <div
-                            className="h-full bg-[var(--swiss-black)] transition-all duration-150"
-                            style={{
-                              width:
-                                progress.percent !== null
-                                  ? `${progress.percent}%`
-                                  : '35%',
-                            }}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleCancelDownload}
-                          className="mt-3 text-xs uppercase tracking-[0.08em] text-[var(--swiss-black)] underline underline-offset-4 hover:text-[var(--swiss-text)] min-h-[36px]"
-                        >
-                          Cancel Transfer
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Resolved Media Preview & High-Quality Output Controls */}
-                    {resolved && selectedVariant && (
-                      <div className="mt-8 pt-6 border-t-2 border-[var(--swiss-black)]">
-                        <div className="flex flex-col sm:flex-row gap-6">
-                          <div className="w-full sm:w-48 shrink-0 bg-[var(--swiss-black)] aspect-[4/5] overflow-hidden border border-[var(--swiss-rule)]">
-                            {resolved.type === 'video' && !previewFailed ? (
-                              <video
-                                key={selectedVariant.url}
-                                src={buildProxyVideoUrl(selectedVariant.url)}
-                                poster={
-                                  resolved.thumbnailUrl
-                                    ? buildProxyThumbUrl(resolved.thumbnailUrl)
-                                    : undefined
-                                }
-                                controls
-                                playsInline
-                                preload="metadata"
-                                onError={() => setPreviewFailed(true)}
-                                className="w-full h-full object-contain bg-black"
-                              />
-                            ) : resolved.thumbnailUrl ? (
-                              <img
-                                src={buildProxyThumbUrl(resolved.thumbnailUrl)}
-                                alt={resolved.title}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-[var(--swiss-white)] text-xs uppercase tracking-[0.1em]">
-                                Ready
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex-1 min-w-0 flex flex-col justify-between">
-                            <div>
-                              <p className="eyebrow">
-                                {resolved.type === 'video' ? 'Video' : 'Image'}{' '}
-                                · @{resolved.author}
-                              </p>
-                              <h2 className="mt-2 text-2xl text-[var(--swiss-black)] leading-tight line-clamp-2">
-                                {resolved.title}
-                              </h2>
-                              <p className="mt-2 text-xs text-[var(--swiss-text)] tabular-nums">
-                                <span>{selectedVariant.label}</span>
-                                {(selectedVariant.width > 0 ||
-                                  resolved.width > 0) && (
-                                  <>
-                                    <span aria-hidden="true"> · </span>
-                                    <span>
-                                      {selectedVariant.width || resolved.width}×
-                                      {selectedVariant.height ||
-                                        resolved.height}
-                                    </span>
-                                  </>
-                                )}
-                                {resolved.durationSec !== null && (
-                                  <>
-                                    <span aria-hidden="true"> · </span>
-                                    <span>
-                                      {formatDuration(resolved.durationSec)}
-                                    </span>
-                                  </>
-                                )}
-                              </p>
-
-                              {resolved.variants.length > 1 && (
-                                <div className="mt-5">
-                                  <p className="eyebrow mb-2">Output Quality</p>
-                                  <div className="flex flex-wrap gap-2">
-                                    {resolved.variants.map((variant) => {
-                                      const active =
-                                        variant.id === selectedVariant.id;
-                                      return (
-                                        <button
-                                          key={variant.id}
-                                          type="button"
-                                          onClick={() => {
-                                            setSelectedVariantId(variant.id);
-                                            setPreviewFailed(false);
-                                          }}
-                                          className={`min-h-[40px] px-3.5 text-xs uppercase tracking-[0.06em] border transition-colors cursor-pointer ${
-                                            active
-                                              ? 'bg-[var(--swiss-black)] text-[var(--swiss-white)] border-[var(--swiss-black)]'
-                                              : 'bg-transparent text-[var(--swiss-black)] border-[var(--swiss-rule)] hover:border-[var(--swiss-black)]'
-                                          }`}
-                                        >
-                                          {variant.label}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="mt-6 flex flex-col sm:flex-row gap-3">
-                              <button
-                                type="button"
-                                disabled={Boolean(activeAction)}
-                                onClick={() => void handleSave('device')}
-                                className="button flex-1"
-                              >
-                                <Download
-                                  className="h-4 w-4"
+                    {savedLinks.length > 0 && (
+                      <ul className="mt-6 divide-y divide-[var(--swiss-rule)] border-t border-[var(--swiss-rule)]">
+                        {savedLinks.slice(0, 6).map((link) => (
+                          <li
+                            key={link.id}
+                            className="py-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-medium text-[var(--swiss-black)] truncate flex items-center gap-2">
+                                <Link2
+                                  className="h-3.5 w-3.5 shrink-0 text-[var(--swiss-text)]"
                                   aria-hidden="true"
                                 />
-                                <span>
-                                  {activeAction === 'device'
-                                    ? 'Downloading…'
-                                    : 'Save to Device'}
-                                </span>
+                                <span className="truncate">{link.label}</span>
+                              </p>
+                              <p className="text-xs text-[var(--swiss-text)] truncate mt-0.5">
+                                {link.url}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <a
+                                href={link.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`Open ${link.label}`}
+                                className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-[var(--swiss-rule)] bg-[var(--swiss-white)] text-[var(--swiss-black)] hover:border-[var(--swiss-black)] transition-colors"
+                              >
+                                <ExternalLink
+                                  className="h-3.5 w-3.5"
+                                  aria-hidden="true"
+                                />
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyLink(link)}
+                                aria-label={`Copy ${link.label}`}
+                                className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-[var(--swiss-rule)] bg-[var(--swiss-white)] text-[var(--swiss-black)] hover:border-[var(--swiss-black)] transition-colors"
+                              >
+                                {copiedId === link.id ? (
+                                  <Check
+                                    className="h-3.5 w-3.5"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <Copy
+                                    className="h-3.5 w-3.5"
+                                    aria-hidden="true"
+                                  />
+                                )}
                               </button>
                               <button
                                 type="button"
-                                disabled={Boolean(activeAction)}
-                                onClick={() => void handleSave('vault')}
-                                className="button button--outline flex-1"
+                                onClick={() => handleDeleteLink(link.id)}
+                                aria-label={`Remove ${link.label}`}
+                                className="min-h-[40px] min-w-[40px] flex items-center justify-center border border-[var(--swiss-rule)] bg-[var(--swiss-white)] text-[var(--swiss-text)] hover:border-[var(--swiss-black)] hover:text-[var(--swiss-black)] transition-colors"
                               >
-                                <Archive
-                                  className="h-4 w-4"
+                                <Trash2
+                                  className="h-3.5 w-3.5"
                                   aria-hidden="true"
                                 />
-                                <span>
-                                  {activeAction === 'vault'
-                                    ? 'Saving…'
-                                    : 'Save Offline'}
-                                </span>
                               </button>
                             </div>
-                            <a
-                              href={buildProxyVideoUrl(
-                                selectedVariant.url,
-                                buildSafeFilename(
-                                  resolved.title,
-                                  resolved.author,
-                                  selectedVariant.mimeType,
-                                ),
-                                true,
-                              )}
-                              download={buildSafeFilename(
-                                resolved.title,
-                                resolved.author,
-                                selectedVariant.mimeType,
-                              )}
-                              className="mt-3 inline-block text-xs uppercase tracking-[0.08em] text-[var(--swiss-text)] underline underline-offset-4 hover:text-[var(--swiss-black)]"
-                            >
-                              Use direct browser download
-                            </a>
-                          </div>
-                        </div>
-                      </div>
+                          </li>
+                        ))}
+                      </ul>
                     )}
                   </div>
                 </div>
-              </div>
-            </section>
 
-            {/* Section 2: Paper Band — Local File Import & Storage Metrics */}
-            <section className="band">
-              <div className="swiss-grid items-start">
-                <div className="col-span-12 lg:col-span-6">
+                <div className="col-span-12 lg:col-span-5 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-6">
                   <div className="card">
-                    <p className="eyebrow">Offline Import</p>
-                    <h2 className="mt-3 text-2xl sm:text-3xl text-[var(--swiss-black)]">
-                      Store videos directly from your phone.
-                    </h2>
-                    <p className="mt-3 text-sm text-[var(--swiss-text)] max-w-[46ch]">
-                      If a post is private or already downloaded, import the MP4
-                      or photo directly into your local vault. Files never leave
-                      your device and play offline anytime.
-                    </p>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="video/*,image/*"
-                      multiple
-                      onChange={(e) => void handleImportFiles(e)}
-                      className="sr-only"
-                    />
-                    <div className="mt-6 flex flex-wrap gap-3">
-                      <button
-                        type="button"
-                        disabled={importing}
-                        onClick={() => fileInputRef.current?.click()}
-                        className="button button--outline"
-                      >
-                        <Upload className="h-4 w-4" aria-hidden="true" />
-                        <span>
-                          {importing ? 'Importing…' : 'Import Local Media'}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="col-span-12 lg:col-span-6 grid grid-cols-1 sm:grid-cols-3 gap-6">
-                  <div className="card">
-                    <p className="eyebrow">Saved</p>
-                    <p className="mt-3 text-4xl font-light text-[var(--swiss-black)] tabular-nums">
+                    <p className="eyebrow">Saved Media</p>
+                    <p className="mt-2 text-4xl font-light text-[var(--swiss-black)] tabular-nums">
                       {storageSummary.itemCount}
                     </p>
-                    <p className="mt-2 text-xs text-[var(--swiss-text)]">
-                      Local videos and images ready offline
-                    </p>
                   </div>
-
                   <div className="card">
-                    <p className="eyebrow">Vault Size</p>
-                    <p className="mt-3 text-4xl font-light text-[var(--swiss-black)] tabular-nums">
+                    <p className="eyebrow">Vault Storage</p>
+                    <p className="mt-2 text-4xl font-light text-[var(--swiss-black)] tabular-nums">
                       {formatBytes(storageSummary.vaultBytes)}
                     </p>
-                    <p className="mt-2 text-xs text-[var(--swiss-text)]">
-                      Stored inside browser IndexedDB
-                    </p>
                   </div>
-
                   <div className="card">
-                    <p className="eyebrow">Network</p>
-                    <p className="mt-3 text-2xl sm:text-3xl font-light text-[var(--swiss-black)]">
-                      {isOnline ? 'Online' : 'Offline'}
-                    </p>
-                    <p className="mt-2 text-xs text-[var(--swiss-text)]">
-                      {isInstalled
-                        ? 'Running as installed app'
-                        : 'Installable for home screen'}
+                    <p className="eyebrow">Saved Links</p>
+                    <p className="mt-2 text-4xl font-light text-[var(--swiss-black)] tabular-nums">
+                      {savedLinks.length}
                     </p>
                   </div>
                 </div>
               </div>
             </section>
 
-            {/* Section 3: Recent Saved Vault Preview */}
+            {/* Section 3: Recent Saved Media */}
             <section className="bg-[var(--swiss-white)]">
               <div className="swiss-grid">
                 <div className="col-span-12 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -996,12 +676,11 @@ export default function App() {
                 ) : vaultItems.length === 0 ? (
                   <div className="col-span-12 card">
                     <p className="text-base text-[var(--swiss-black)]">
-                      Your offline vault is empty.
+                      Nothing saved yet.
                     </p>
-                    <p className="mt-2 text-sm text-[var(--swiss-text)] max-w-[52ch]">
-                      Fetch a public Instagram video and select Save Offline, or
-                      import a file from your device above to watch without an
-                      internet connection.
+                    <p className="mt-2 text-sm text-[var(--swiss-text)] max-w-[48ch]">
+                      Tap Choose Files above to store your first video or photo
+                      for offline playback.
                     </p>
                   </div>
                 ) : (
@@ -1033,27 +712,19 @@ export default function App() {
                   <p className="mt-2 text-sm text-[var(--swiss-text)] tabular-nums">
                     {storageSummary.itemCount}{' '}
                     {storageSummary.itemCount === 1 ? 'item' : 'items'} ·{' '}
-                    {formatBytes(storageSummary.vaultBytes)} saved locally
+                    {formatBytes(storageSummary.vaultBytes)} saved on device
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="video/*,image/*"
-                    multiple
-                    onChange={(e) => void handleImportFiles(e)}
-                    className="sr-only"
-                  />
                   <button
                     type="button"
                     disabled={importing}
                     onClick={() => fileInputRef.current?.click()}
-                    className="button button--outline"
+                    className="button"
                   >
                     <Upload className="h-4 w-4" aria-hidden="true" />
-                    <span>{importing ? 'Importing…' : 'Import File'}</span>
+                    <span>{importing ? 'Saving…' : 'Add Files'}</span>
                   </button>
 
                   {vaultItems.length > 0 && !confirmClearAll && (
@@ -1088,7 +759,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Storage Quota Bar & Filters */}
               <div className="col-span-12 card">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -1123,7 +793,7 @@ export default function App() {
                       type="search"
                       value={vaultSearch}
                       onChange={(e) => setVaultSearch(e.target.value)}
-                      placeholder="Filter by title or author"
+                      placeholder="Filter by title or creator"
                       aria-label="Filter saved media"
                       className="swiss-input pl-10 min-h-[44px] text-sm"
                     />
@@ -1157,13 +827,14 @@ export default function App() {
                 <div className="col-span-12 py-12 text-center border-t border-[var(--swiss-rule)]">
                   <p className="text-base text-[var(--swiss-black)]">
                     {vaultItems.length === 0
-                      ? 'No saved videos yet.'
+                      ? 'No saved videos or photos yet.'
                       : 'No saved items match your filter.'}
                   </p>
                   <button
                     type="button"
                     onClick={() => {
-                      if (vaultItems.length === 0) setView('save');
+                      if (vaultItems.length === 0)
+                        fileInputRef.current?.click();
                       else {
                         setVaultFilter('all');
                         setVaultSearch('');
@@ -1171,9 +842,7 @@ export default function App() {
                     }}
                     className="button button--outline mt-5"
                   >
-                    {vaultItems.length === 0
-                      ? 'Save First Video'
-                      : 'Reset Filters'}
+                    {vaultItems.length === 0 ? 'Add First File' : 'Reset Filters'}
                   </button>
                 </div>
               ) : (
@@ -1192,7 +861,7 @@ export default function App() {
           </section>
         )}
 
-        {view === 'guide' && (
+        {view === 'install' && (
           <>
             <section className="bg-[var(--swiss-white)]">
               <div className="swiss-grid items-start">
@@ -1202,9 +871,9 @@ export default function App() {
                     Install InstaSaver on your phone.
                   </h1>
                   <p className="mt-4 text-[15px] text-[var(--swiss-text)] max-w-[40ch]">
-                    Add InstaSaver to your home screen for full-screen mobile
-                    access, instant offline vault playback, and direct link
-                    sharing from Android.
+                    Works completely offline with zero servers or APIs. Add it
+                    to your home screen for instant vault playback and quick
+                    link bookmarking.
                   </p>
                   <div className="mt-6">
                     {isInstalled ? (
@@ -1226,9 +895,9 @@ export default function App() {
                     </h2>
                     <ol className="mt-4 space-y-2.5 text-sm text-[var(--swiss-text)]">
                       <li>1. Open this page in Safari.</li>
-                      <li>2. Tap the Share button in the bottom toolbar.</li>
-                      <li>3. Scroll down and select Add to Home Screen.</li>
-                      <li>4. Confirm with Add for offline launch.</li>
+                      <li>2. Tap the Share button in the toolbar.</li>
+                      <li>3. Select Add to Home Screen.</li>
+                      <li>4. Tap Add to launch offline anytime.</li>
                     </ol>
                   </div>
 
@@ -1238,11 +907,11 @@ export default function App() {
                       Chrome
                     </h2>
                     <ol className="mt-4 space-y-2.5 text-sm text-[var(--swiss-text)]">
-                      <li>1. Tap Install above, or open the browser menu.</li>
+                      <li>1. Tap Install above or open the Chrome menu.</li>
                       <li>2. Choose Install app or Add to Home screen.</li>
                       <li>
-                        3. Share any public reel directly to InstaSaver from the
-                        Android share sheet.
+                        3. Share any link from Instagram to save it directly in
+                        your bookmarks.
                       </li>
                     </ol>
                   </div>
@@ -1253,38 +922,37 @@ export default function App() {
             <section className="band">
               <div className="swiss-grid">
                 <div className="col-span-12 md:col-span-4 card">
-                  <p className="eyebrow">01 · Streaming</p>
+                  <p className="eyebrow">01 · Original Quality</p>
                   <h2 className="mt-3 text-xl text-[var(--swiss-black)]">
-                    Direct MP4 output
+                    Zero compression
                   </h2>
                   <p className="mt-2 text-sm text-[var(--swiss-text)]">
-                    Videos stream straight through without heavy buffering,
-                    keeping mobile memory usage low and preventing crashes on
-                    large HD clips.
+                    Files are stored bit-for-bit inside your browser IndexedDB
+                    storage with full original resolution and crisp poster
+                    thumbnails.
                   </p>
                 </div>
 
                 <div className="col-span-12 md:col-span-4 card">
-                  <p className="eyebrow">02 · Offline Vault</p>
+                  <p className="eyebrow">02 · No API Required</p>
                   <h2 className="mt-3 text-xl text-[var(--swiss-black)]">
-                    Stored on your device
+                    Always reliable
                   </h2>
                   <p className="mt-2 text-sm text-[var(--swiss-text)]">
-                    Saved clips stay inside your browser IndexedDB storage with
-                    thumbnails and metadata so they play cleanly without a
-                    connection.
+                    No external servers, rate limits, or expired tokens. Saving,
+                    playback, editing, and exporting all run locally on your
+                    device.
                   </p>
                 </div>
 
                 <div className="col-span-12 md:col-span-4 card">
-                  <p className="eyebrow">03 · Privacy</p>
+                  <p className="eyebrow">03 · Private</p>
                   <h2 className="mt-3 text-xl text-[var(--swiss-black)]">
-                    No account needed
+                    Stays on your phone
                   </h2>
                   <p className="mt-2 text-sm text-[var(--swiss-text)]">
-                    All links are verified against Instagram media hosts before
-                    streaming. No logins, tracking, or cloud uploads are
-                    required.
+                    Your videos, photos, and bookmarked links never leave your
+                    device. No account or cloud upload is ever needed.
                   </p>
                 </div>
               </div>
@@ -1293,17 +961,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Quiet Swiss Footer */}
       <footer className="hidden md:block border-t border-[var(--swiss-rule)] bg-[var(--swiss-white)]">
         <div className="max-w-[72rem] mx-auto px-8 py-6 flex items-center justify-between gap-4 text-xs text-[var(--swiss-text)]">
           <span className="font-medium text-[var(--swiss-black)]">
             InstaSaver
           </span>
-          <span>Save only content you own or have permission to archive.</span>
+          <span>100% local & offline · Zero external APIs</span>
         </div>
       </footer>
 
-      {/* Fixed Mobile Bottom Tab Bar (56px + safe area, <= 15% aggregate sticky height) */}
+      {/* Fixed Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--swiss-white)] border-t border-[var(--swiss-rule)] pb-safe"
@@ -1311,14 +978,16 @@ export default function App() {
         <div className="grid grid-cols-3 h-14">
           {(
             [
-              {key: 'save', label: 'Save', Icon: Download},
+              {key: 'save', label: 'Save', Icon: Upload},
               {
                 key: 'vault',
                 label:
-                  vaultItems.length > 0 ? `Vault (${vaultItems.length})` : 'Vault',
+                  vaultItems.length > 0
+                    ? `Vault (${vaultItems.length})`
+                    : 'Vault',
                 Icon: Archive,
               },
-              {key: 'guide', label: 'Install', Icon: Smartphone},
+              {key: 'install', label: 'Install', Icon: Smartphone},
             ] as const
           ).map(({key, label, Icon}) => {
             const active = view === key;
@@ -1346,11 +1015,11 @@ export default function App() {
         </div>
       </nav>
 
-      {/* On-demand Offline Video Player Modal */}
       <VideoPlayerModal
         item={playingItem}
         onClose={() => setPlayingItem(null)}
         onDelete={handleDeleteItem}
+        onUpdated={handleUpdatedItem}
       />
     </div>
   );

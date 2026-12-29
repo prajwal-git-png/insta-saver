@@ -1,9 +1,15 @@
-import type {StorageSummary, VaultItemMeta, VaultRecord} from '../types/media';
+import type {
+  SavedLink,
+  StorageSummary,
+  VaultItemMeta,
+  VaultRecord,
+} from '../types/media';
 
 const DB_NAME = 'instasaver_vault';
 const DB_VERSION = 1;
 const STORE_META = 'items_meta';
 const STORE_BLOBS = 'items_blobs';
+const LINKS_STORAGE_KEY = 'instasaver_links_v1';
 
 interface BlobEntry {
   id: string;
@@ -65,19 +71,46 @@ export async function saveToVault(record: VaultRecord): Promise<void> {
       if (err && err.name === 'QuotaExceededError') {
         reject(
           new Error(
-            'Device storage is full. Delete older videos from the Vault and try again.',
+            'Device storage is full. Delete older files from the Vault and try again.',
           ),
         );
       } else {
-        reject(err || new Error('Failed to write video to local storage.'));
+        reject(err || new Error('Failed to save file to device storage.'));
       }
     };
     tx.onabort = () => {
       reject(
         tx.error ||
-          new Error('Saving was aborted because device storage could not be allocated.'),
+          new Error('Saving stopped because device storage could not be allocated.'),
       );
     };
+  });
+}
+
+export async function updateVaultItemMeta(
+  id: string,
+  updates: Pick<VaultItemMeta, 'title' | 'author' | 'notes'>,
+): Promise<VaultItemMeta | null> {
+  const db = await openVaultDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, 'readwrite');
+    const store = tx.objectStore(STORE_META);
+    const getReq = store.get(id);
+    let updatedItem: VaultItemMeta | null = null;
+    getReq.onsuccess = () => {
+      const existing = getReq.result as VaultItemMeta | undefined;
+      if (!existing) return;
+      updatedItem = {
+        ...existing,
+        title: updates.title.trim() || existing.title,
+        author: updates.author.trim().replace(/^@/, '') || 'saved',
+        notes: updates.notes.trim(),
+      };
+      store.put(updatedItem);
+    };
+    tx.oncomplete = () => resolve(updatedItem);
+    tx.onerror = () =>
+      reject(tx.error || new Error('Could not update item details.'));
   });
 }
 
@@ -85,15 +118,14 @@ export async function listVaultItems(): Promise<VaultItemMeta[]> {
   const db = await openVaultDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_META, 'readonly');
-    const store = tx.objectStore(STORE_META);
-    const req = store.getAll();
+    const req = tx.objectStore(STORE_META).getAll();
     req.onsuccess = () => {
       const items = (req.result as VaultItemMeta[]) || [];
       items.sort((a, b) => b.savedAt - a.savedAt);
       resolve(items);
     };
     req.onerror = () =>
-      reject(req.error || new Error('Could not read saved videos.'));
+      reject(req.error || new Error('Could not read saved files.'));
   });
 }
 
@@ -107,7 +139,7 @@ export async function getVaultMediaBlob(id: string): Promise<Blob | null> {
       resolve(entry?.mediaBlob || null);
     };
     req.onerror = () =>
-      reject(req.error || new Error('Could not load video file.'));
+      reject(req.error || new Error('Could not load saved media.'));
   });
 }
 
@@ -133,7 +165,7 @@ export async function deleteVaultItem(id: string): Promise<void> {
     tx.objectStore(STORE_BLOBS).delete(id);
     tx.oncomplete = () => resolve();
     tx.onerror = () =>
-      reject(tx.error || new Error('Could not delete item from vault.'));
+      reject(tx.error || new Error('Could not delete file from vault.'));
   });
 }
 
@@ -161,13 +193,126 @@ export async function getStorageSummary(
       quotaBytes = est.quota ?? 0;
     }
   } catch {
-    // Gracefully fall back to vaultBytes only
+    // Fallback to vaultBytes only
   }
   return {
     usedBytes,
     quotaBytes,
     vaultBytes,
     itemCount: items.length,
+  };
+}
+
+// --- Saved Links (localStorage, zero API) ---
+
+export function loadSavedLinks(): SavedLink[] {
+  try {
+    const raw = localStorage.getItem(LINKS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is SavedLink =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as SavedLink).id === 'string' &&
+          typeof (item as SavedLink).url === 'string' &&
+          isSafeExternalUrl((item as SavedLink).url),
+      )
+      .sort((a, b) => b.savedAt - a.savedAt);
+  } catch {
+    return [];
+  }
+}
+
+export function persistSavedLinks(links: SavedLink[]): void {
+  try {
+    localStorage.setItem(LINKS_STORAGE_KEY, JSON.stringify(links));
+  } catch {
+    // Ignore storage quota issues on link bookmarks
+  }
+}
+
+export function isSafeExternalUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function parseLinkInfo(rawInput: string): {
+  url: string;
+  label: string;
+  kind: SavedLink['kind'];
+} | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  const urlMatch = trimmed.match(/https?:\/\/[^\s"'<>]+/i);
+  const candidate = urlMatch
+    ? urlMatch[0]
+    : /^www\.|^instagram\.com|^instagr\.am/i.test(trimmed)
+      ? `https://${trimmed}`
+      : '';
+  if (!candidate) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname;
+
+  if (/\.(mp4|webm|mov|m4v|jpg|jpeg|png|webp)(\?|$)/i.test(path)) {
+    const name = path.split('/').pop() || 'Direct media file';
+    return {url: parsed.toString(), label: name.slice(0, 48), kind: 'direct'};
+  }
+
+  if (host.includes('instagram.com') || host.includes('instagr.am')) {
+    const reelMatch = path.match(/\/reels?\/([A-Za-z0-9_-]+)/i);
+    if (reelMatch?.[1]) {
+      return {
+        url: parsed.toString(),
+        label: `Reel · ${reelMatch[1]}`,
+        kind: 'reel',
+      };
+    }
+    const postMatch = path.match(/\/p\/([A-Za-z0-9_-]+)/i);
+    if (postMatch?.[1]) {
+      return {
+        url: parsed.toString(),
+        label: `Post · ${postMatch[1]}`,
+        kind: 'post',
+      };
+    }
+    const tvMatch = path.match(/\/tv\/([A-Za-z0-9_-]+)/i);
+    if (tvMatch?.[1]) {
+      return {
+        url: parsed.toString(),
+        label: `Video · ${tvMatch[1]}`,
+        kind: 'tv',
+      };
+    }
+    return {
+      url: parsed.toString(),
+      label: `Instagram link`,
+      kind: 'link',
+    };
+  }
+
+  return {
+    url: parsed.toString(),
+    label: `${host.replace(/^www\./, '')}${path !== '/' ? path.slice(0, 24) : ''}`,
+    kind: 'link',
   };
 }
 
@@ -196,21 +341,23 @@ export function buildSafeFilename(
 ): string {
   const ext = mimeType.includes('webm')
     ? 'webm'
-    : mimeType.includes('png')
-      ? 'png'
-      : mimeType.includes('webp')
-        ? 'webp'
-        : mimeType.includes('image')
-          ? 'jpg'
-          : 'mp4';
+    : mimeType.includes('quicktime')
+      ? 'mov'
+      : mimeType.includes('png')
+        ? 'png'
+        : mimeType.includes('webp')
+          ? 'webp'
+          : mimeType.includes('image')
+            ? 'jpg'
+            : 'mp4';
   const cleanPart = (s: string) =>
     s
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '')
       .slice(0, 28);
-  const a = cleanPart(author) || 'insta';
-  const t = cleanPart(title) || 'video';
+  const a = cleanPart(author) || 'saved';
+  const t = cleanPart(title) || 'media';
   return `${a}_${t}.${ext}`;
 }
 
@@ -223,7 +370,6 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  // Delay revocation slightly so iOS/Android browsers finish initiating the save
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
@@ -348,7 +494,7 @@ export async function extractLocalFileDetails(file: File): Promise<{
                 });
               },
               'image/jpeg',
-              0.82,
+              0.84,
             );
             return;
           }
